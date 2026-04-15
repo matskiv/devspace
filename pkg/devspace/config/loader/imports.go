@@ -13,6 +13,7 @@ import (
 	"github.com/loft-sh/devspace/pkg/util/log"
 	"github.com/loft-sh/devspace/pkg/util/yamlutil"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 )
 
 var ImportSections = []string{
@@ -65,27 +66,47 @@ func ResolveImports(ctx context.Context, resolver variable.Resolver, basePath st
 		return nil, err
 	}
 
-	// load imports
-	for _, i := range imports.Imports {
-		if i.Enabled != nil && !*i.Enabled {
-			continue
+	// Phase 1: download and parse all imports concurrently
+	type importResult struct {
+		configPath string
+		data       map[string]interface{}
+	}
+	results := make([]importResult, len(imports.Imports))
+	{
+		g, ctx := errgroup.WithContext(ctx)
+		for i, imp := range imports.Imports {
+			if imp.Enabled != nil && !*imp.Enabled {
+				continue
+			}
+			g.Go(func() error {
+				configPath, err := dependencyutil.DownloadDependency(ctx, basePath, &imp.SourceConfig, log)
+				if err != nil {
+					return errors.Wrap(err, "resolve import")
+				}
+				fileContent, err := os.ReadFile(configPath)
+				if err != nil {
+					return errors.Wrap(err, "read import config")
+				}
+				importData := map[string]interface{}{}
+				if err := yamlutil.Unmarshal(fileContent, &importData); err != nil {
+					return err
+				}
+				results[i] = importResult{configPath: configPath, data: importData}
+				return nil
+			})
 		}
-
-		configPath, err := dependencyutil.DownloadDependency(ctx, basePath, &i.SourceConfig, log)
-		if err != nil {
-			return nil, errors.Wrap(err, "resolve import")
-		}
-
-		fileContent, err := os.ReadFile(configPath)
-		if err != nil {
-			return nil, errors.Wrap(err, "read import config")
-		}
-
-		importData := map[string]interface{}{}
-		err = yamlutil.Unmarshal(fileContent, &importData)
-		if err != nil {
+		if err := g.Wait(); err != nil {
 			return nil, err
 		}
+	}
+
+	// Phase 2: merge imports in order (first-wins semantics require sequential processing)
+	for i, imp := range imports.Imports {
+		if imp.Enabled != nil && !*imp.Enabled {
+			continue
+		}
+		configPath := results[i].configPath
+		importData := results[i].data
 
 		configVersion, ok := importData["version"].(string)
 		if !ok {

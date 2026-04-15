@@ -20,6 +20,7 @@ import (
 	"github.com/loft-sh/devspace/pkg/devspace/kubectl"
 	"github.com/loft-sh/devspace/pkg/util/stringutil"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 )
 
 // ResolverInterface defines the resolver interface that takes dependency configs and resolves them
@@ -116,6 +117,9 @@ func (r *resolver) resolveRecursive(ctx devspacecontext.Context, basePath, paren
 	if currentDependency != nil {
 		currentDependency.children = []types.Dependency{}
 	}
+
+	// collect valid deps, skipping disabled/filtered ones
+	var validDeps []*latest.DependencyConfig
 	for _, dependencyConfig := range dependencies {
 		if contains(options.SkipDependencies, dependencyConfig.Name) {
 			continue
@@ -129,13 +133,32 @@ func (r *resolver) resolveRecursive(ctx devspacecontext.Context, basePath, paren
 			ctx.Log().Debugf("Skip dependency %s, because it is disabled", dependencyConfig.Name)
 			continue
 		}
+		validDeps = append(validDeps, dependencyConfig)
+	}
 
-		dependencyConfigPath, err := util.DownloadDependency(ctx.Context(), basePath, dependencyConfig.Source, ctx.Log())
-		if err != nil {
+	// download all dependencies concurrently
+	configPaths := make([]string, len(validDeps))
+	{
+		log := ctx.Log()
+		g, ctx := errgroup.WithContext(ctx.Context())
+		for i, dependencyConfig := range validDeps {
+			g.Go(func() error {
+				configPath, err := util.DownloadDependency(ctx, basePath, dependencyConfig.Source, log)
+				if err != nil {
+					return err
+				}
+				configPaths[i] = configPath
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
 			return err
 		}
+	}
 
-		// Try to insert new edge
+	for i, dependencyConfig := range validDeps {
+		dependencyConfigPath := configPaths[i]
+
 		var (
 			child *Dependency
 		)
@@ -150,11 +173,10 @@ func (r *resolver) resolveRecursive(ctx devspacecontext.Context, basePath, paren
 				if _, ok := err.(*graph.CyclicError); !ok {
 					return err
 				}
-
 				ctx.Log().Debugf(err.Error())
 			}
 		} else {
-			child, err = r.resolveDependency(ctx, dependencyConfigPath, dependencyConfig.Name, dependencyConfig)
+			child, err := r.resolveDependency(ctx, dependencyConfigPath, dependencyConfig.Name, dependencyConfig)
 			if err != nil {
 				return err
 			}

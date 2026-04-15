@@ -33,8 +33,11 @@ func init() {
 	DependencyFolderPath = filepath.Join(homedir, filepath.FromSlash(DependencyFolder))
 }
 
-// downloadMutex makes sure we only download a single dependency at a time
-var downloadMutex = sync.Mutex{}
+// downloadLocks provides per-repo locking so repos can be cloned concurrently
+var downloadLocks sync.Map
+
+// pulledInSession tracks which local repo paths have been git-pulled already
+var pulledInSession sync.Map
 
 func GetDependencyPath(workingDirectory string, source *latest.SourceConfig) (configPath string, err error) {
 	ID, err := GetDependencyID(source)
@@ -79,9 +82,6 @@ func switchURLType(gitPath string) string {
 }
 
 func DownloadDependency(ctx context.Context, workingDirectory string, source *latest.SourceConfig, log log.Logger) (configPath string, err error) {
-	downloadMutex.Lock()
-	defer downloadMutex.Unlock()
-
 	ID, err := GetDependencyID(source)
 	if err != nil {
 		return "", err
@@ -95,6 +95,11 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 
 		_ = os.MkdirAll(DependencyFolderPath, 0755)
 		localPath = filepath.Join(DependencyFolderPath, ID)
+
+		m, _ := downloadLocks.LoadOrStore(localPath, &sync.Mutex{})
+		mu := m.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
 
 		// Check if dependency are cached locally
 		_, statErr := os.Stat(localPath)
@@ -146,18 +151,26 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 
 		// Git pull
 		if !source.DisablePull && source.Revision == "" {
-			err = repo.Pull(ctx)
-			if err != nil {
-				log.Warn(err)
+			if _, alreadyPulled := pulledInSession.Load(localPath); !alreadyPulled {
+				err = repo.Pull(ctx)
+				if err != nil {
+					log.Warn(err)
+				} else {
+					pulledInSession.Store(localPath, struct{}{})
+					log.Debugf("Pulled %s", gitPath)
+				}
 			}
-
-			log.Debugf("Pulled %s", gitPath)
 		}
 
 		// Resolve local source
 	} else if source.Path != "" {
 		if isURL(source.Path) {
 			localPath = filepath.Join(DependencyFolderPath, ID)
+			actual, _ := downloadLocks.LoadOrStore(localPath, &sync.Mutex{})
+			mu := actual.(*sync.Mutex)
+			mu.Lock()
+			defer mu.Unlock()
+
 			_ = os.MkdirAll(localPath, 0755)
 
 			// Check if dependency exists
