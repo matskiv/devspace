@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strings"
 	"path/filepath"
 	"time"
 
@@ -628,6 +629,31 @@ dep2dep2wait
 		framework.ExpectNoError(err)
 	})
 
+	ginkgo.It("should pull the same git repo only once per session", func() {
+		origPath := dependencyutil.DependencyFolderPath
+		cacheDir, err := os.MkdirTemp("", "devspace-dep-cache-*")
+		framework.ExpectNoError(err)
+		dependencyutil.DependencyFolderPath = cacheDir
+		defer func() {
+			os.RemoveAll(cacheDir)
+			dependencyutil.DependencyFolderPath = origPath
+		}()
+
+		sources := []latest.SourceConfig{
+			{Git: "https://github.com/loft-sh/e2e-test-dependency.git", SubPath: "subA"},
+			{Git: "https://github.com/loft-sh/e2e-test-dependency.git", SubPath: "subB"},
+			{Git: "https://github.com/loft-sh/e2e-test-dependency.git", SubPath: "subC"},
+		}
+
+		logger := &pullCountLogger{}
+		for i := range sources {
+			_, err := dependencyutil.DownloadDependency(context.Background(), ginkgo.GinkgoT().TempDir(), &sources[i], logger)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+
+		gomega.Expect(logger.count).To(gomega.Equal(1), "expected exactly 1 git pull for 3 deps sharing the same URL+branch")
+	})
+
 	ginkgo.It("should error on disabled dependencies during run_dependencies [NAME]", func() {
 		tempDir, err := framework.CopyToTempDir("tests/dependencies/testdata/disabled")
 		framework.ExpectNoError(err)
@@ -657,3 +683,15 @@ dep2dep2wait
 		framework.ExpectLocalFileContainSubstringImmediately(".devspace/logs/devspace-name.log", "couldn't find dependency dep1")
 	})
 })
+
+// pullCountLogger wraps DiscardLogger and counts "Pulled " debug messages.
+type pullCountLogger struct {
+	log.DiscardLogger
+	count int
+}
+
+func (l *pullCountLogger) Debugf(format string, args ...interface{}) {
+	if strings.HasPrefix(format, "Pulled ") {
+		l.count++
+	}
+}
